@@ -7,17 +7,25 @@
  * and creates Jira tickets via the Jira Cloud REST API.
  *
  * Usage:
- *   node create-tickets.js --file <path> [--project <KEY>] [--dry-run]
- *   node create-tickets.js --json '<json-array>' [--project <KEY>] [--dry-run]
+ *   node create-tickets.js --file <path> [--site <name>] [--project <KEY>] [--dry-run]
+ *   node create-tickets.js --json '<json-array>' [--site <name>] [--project <KEY>] [--dry-run]
  *
  * Each record supports these fields:
  *   summary     (required) - ticket title
- *   project     (required if JIRA_DEFAULT_PROJECT not set) - project key
+ *   project     (required if defaultProject not set for site) - project key
  *   description - ticket body text
  *   issuetype   - Bug | Story | Task | Epic  (default: Task)
  *   priority    - Highest | High | Medium | Low | Lowest
  *   assignee    - Jira account ID
  *   labels      - array of strings (JSON/YAML) or semicolon-separated (CSV)
+ *   parent      - parent issue key (e.g. PROJ-123)
+ *
+ * Multi-site config (in .env):
+ *   JIRA_SITES='{"compass":{...},"atproperties":{...}}'
+ *   JIRA_DEFAULT_SITE=compass
+ *
+ * Legacy single-site config (still supported for backward compatibility):
+ *   JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_DEFAULT_PROJECT
  */
 
 "use strict";
@@ -32,30 +40,138 @@ const yaml = require("js-yaml");
 const { parse } = require("csv-parse/sync");
 
 // ---------------------------------------------------------------------------
-// Config / auth
+// Site config resolution
 // ---------------------------------------------------------------------------
 
-const JIRA_BASE_URL = (process.env.JIRA_BASE_URL || "").replace(/\/$/, "");
-const JIRA_EMAIL = process.env.JIRA_EMAIL || "";
-const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN || "";
-const JIRA_DEFAULT_PROJECT = process.env.JIRA_DEFAULT_PROJECT || "";
+/**
+ * Load all configured sites from env vars.
+ *
+ * Preferred format — one block per site using prefixed keys:
+ *   JIRA_SITE_<NAME>_URL=https://...
+ *   JIRA_SITE_<NAME>_EMAIL=you@example.com
+ *   JIRA_SITE_<NAME>_TOKEN=your_token
+ *   JIRA_SITE_<NAME>_PROJECT=PROJ   (optional default project)
+ *
+ * Legacy fallbacks (still supported):
+ *   JIRA_SITES='{"name":{...}}'     (JSON object)
+ *   JIRA_BASE_URL / JIRA_EMAIL / JIRA_API_TOKEN / JIRA_DEFAULT_PROJECT
+ *
+ * Returns a map: { [siteName]: { url, email, token, defaultProject } }
+ */
+function loadSites() {
+  // 1. Preferred: JIRA_SITE_<NAME>_* prefix format
+  const PREFIX = "JIRA_SITE_";
+  const SUFFIX_URL = "_URL";
+  const SUFFIX_EMAIL = "_EMAIL";
+  const SUFFIX_TOKEN = "_TOKEN";
+  const SUFFIX_PROJECT = "_PROJECT";
 
-function validateEnv() {
-  const missing = ["JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN"].filter(
-    (k) => !process.env[k]
-  );
-  if (missing.length) {
-    console.error(
-      `[ERROR] Missing required environment variables: ${missing.join(", ")}`
-    );
-    console.error("        Copy .env.example to .env and fill in your credentials.");
-    process.exit(1);
+  const siteNames = new Set();
+  for (const key of Object.keys(process.env)) {
+    if (key.startsWith(PREFIX) && key.endsWith(SUFFIX_URL)) {
+      // Extract site name: JIRA_SITE_<NAME>_URL → <NAME> (lowercased)
+      const name = key
+        .slice(PREFIX.length, -SUFFIX_URL.length)
+        .toLowerCase();
+      siteNames.add(name);
+    }
   }
+
+  if (siteNames.size > 0) {
+    const sites = {};
+    for (const name of siteNames) {
+      const upper = name.toUpperCase();
+      const url = (process.env[`${PREFIX}${upper}${SUFFIX_URL}`] || "").replace(/\/$/, "");
+      const email = process.env[`${PREFIX}${upper}${SUFFIX_EMAIL}`] || "";
+      const token = process.env[`${PREFIX}${upper}${SUFFIX_TOKEN}`] || "";
+      const defaultProject = process.env[`${PREFIX}${upper}${SUFFIX_PROJECT}`] || "";
+
+      if (!url || !email || !token) {
+        console.error(
+          `[ERROR] Site "${name}" is missing required fields. ` +
+            `Ensure JIRA_SITE_${upper}_URL, _EMAIL, and _TOKEN are all set.`
+        );
+        process.exit(1);
+      }
+      sites[name] = { url, email, token, defaultProject };
+    }
+    return sites;
+  }
+
+  // 2. Legacy: JIRA_SITES JSON object
+  if (process.env.JIRA_SITES) {
+    try {
+      const sites = JSON.parse(process.env.JIRA_SITES);
+      for (const [name, cfg] of Object.entries(sites)) {
+        if (!cfg.url || !cfg.email || !cfg.token) {
+          console.error(
+            `[ERROR] Site "${name}" in JIRA_SITES is missing required fields (url, email, token).`
+          );
+          process.exit(1);
+        }
+        cfg.url = cfg.url.replace(/\/$/, "");
+        cfg.defaultProject = cfg.defaultProject || "";
+      }
+      return sites;
+    } catch (err) {
+      console.error(`[ERROR] Failed to parse JIRA_SITES JSON: ${err.message}`);
+      process.exit(1);
+    }
+  }
+
+  // 3. Legacy: single-site vars
+  const url = (process.env.JIRA_BASE_URL || "").replace(/\/$/, "");
+  const email = process.env.JIRA_EMAIL || "";
+  const token = process.env.JIRA_API_TOKEN || "";
+  const defaultProject = process.env.JIRA_DEFAULT_PROJECT || "";
+
+  if (url && email && token) {
+    return { default: { url, email, token, defaultProject } };
+  }
+
+  console.error(
+    "[ERROR] No Jira credentials found. Add JIRA_SITE_<NAME>_* variables to .env.\n" +
+      "        See .env.example for the format."
+  );
+  process.exit(1);
 }
 
-function buildAuthHeader() {
-  const token = Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString("base64");
+/**
+ * Resolve which site config to use given the --site flag.
+ */
+function resolveSite(sites, siteName) {
+  const defaultSiteName =
+    process.env.JIRA_DEFAULT_SITE || Object.keys(sites)[0];
+
+  const key = siteName || defaultSiteName;
+  const cfg = sites[key];
+
+  if (!cfg) {
+    const available = Object.keys(sites).join(", ");
+    console.error(
+      `[ERROR] Unknown site "${key}". Available sites: ${available}`
+    );
+    process.exit(1);
+  }
+
+  return { name: key, ...cfg };
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+function buildAuthHeader(site) {
+  const token = Buffer.from(`${site.email}:${site.token}`).toString("base64");
   return `Basic ${token}`;
+}
+
+function authHeaders(site) {
+  return {
+    Authorization: buildAuthHeader(site),
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -63,13 +179,17 @@ function buildAuthHeader() {
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const args = { file: null, json: null, project: null, dryRun: false };
+  const args = { file: null, json: null, site: null, project: null, dryRun: false };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--file" && argv[i + 1]) args.file = argv[++i];
     else if (argv[i] === "--json" && argv[i + 1]) args.json = argv[++i];
+    else if (argv[i] === "--site" && argv[i + 1]) args.site = argv[++i];
     else if (argv[i] === "--project" && argv[i + 1]) args.project = argv[++i];
     else if (argv[i] === "--dry-run") args.dryRun = true;
-    else if (argv[i] === "--help") {
+    else if (argv[i] === "--list-sites") {
+      // Handled after loading sites
+      args.listSites = true;
+    } else if (argv[i] === "--help") {
       printHelp();
       process.exit(0);
     }
@@ -86,15 +206,18 @@ Usage:
 Options:
   --file <path>      Path to input file (.json, .yaml, .yml, .csv)
   --json <string>    Inline JSON array of ticket objects (for programmatic use)
+  --site <name>      Jira site to create tickets on (must match a key in JIRA_SITES)
   --project <KEY>    Override the default Jira project key
   --dry-run          Parse input and print tickets without creating them
+  --list-sites       List all configured Jira sites and exit
   --help             Show this help message
 
-Environment variables (set in .env):
-  JIRA_BASE_URL          e.g. https://yourcompany.atlassian.net
-  JIRA_EMAIL             Your Atlassian account email
-  JIRA_API_TOKEN         API token from https://id.atlassian.com/manage-api-tokens
-  JIRA_DEFAULT_PROJECT   Fallback project key if not specified per record
+Multi-site config (in .env):
+  JIRA_SITES         JSON object with site configs (see .env.example)
+  JIRA_DEFAULT_SITE  Default site name when --site is not specified
+
+Legacy single-site config (still supported):
+  JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, JIRA_DEFAULT_PROJECT
 `);
 }
 
@@ -118,7 +241,7 @@ function readRecords(filePath) {
 
   if (ext === ".csv") {
     return parse(content, {
-      columns: true,        // first row = headers
+      columns: true,
       skip_empty_lines: true,
       trim: true,
     });
@@ -137,11 +260,13 @@ function buildIssuePayload(record, defaultProject) {
   const project = record.project || defaultProject;
   if (!project) {
     throw new Error(
-      `Record is missing a "project" field and JIRA_DEFAULT_PROJECT is not set: ${JSON.stringify(record)}`
+      `Record is missing a "project" field and no default project is configured for this site: ${JSON.stringify(record)}`
     );
   }
   if (!record.summary) {
-    throw new Error(`Record is missing a required "summary" field: ${JSON.stringify(record)}`);
+    throw new Error(
+      `Record is missing a required "summary" field: ${JSON.stringify(record)}`
+    );
   }
 
   // Labels: support array (JSON/YAML) or semicolon-separated string (CSV)
@@ -159,8 +284,7 @@ function buildIssuePayload(record, defaultProject) {
   };
 
   if (record.description) {
-    // Jira Cloud REST API v3 uses Atlassian Document Format (ADF) for description.
-    // We wrap plain text in a minimal ADF document.
+    // Jira Cloud REST API v3 uses Atlassian Document Format (ADF).
     fields.description = {
       type: "doc",
       version: 1,
@@ -185,24 +309,15 @@ function buildIssuePayload(record, defaultProject) {
 // Jira API
 // ---------------------------------------------------------------------------
 
-function authHeaders() {
-  return {
-    Authorization: buildAuthHeader(),
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-}
-
 /**
  * Fetch the Team custom field value (customfield_10200) from a Jira issue.
  * Returns the raw string team ID, or null if not set.
  */
-async function fetchTeamFromIssue(issueKey) {
+async function fetchTeamFromIssue(site, issueKey) {
   try {
-    const url = `${JIRA_BASE_URL}/rest/api/3/issue/${issueKey}?fields=customfield_10200`;
-    const response = await axios.get(url, { headers: authHeaders() });
+    const url = `${site.url}/rest/api/3/issue/${issueKey}?fields=customfield_10200`;
+    const response = await axios.get(url, { headers: authHeaders(site) });
     const team = response.data?.fields?.customfield_10200;
-    // The field is an object like { id: "...", name: "..." }; the raw string ID is what the API accepts.
     return team?.id ?? null;
   } catch {
     return null;
@@ -210,7 +325,7 @@ async function fetchTeamFromIssue(issueKey) {
 }
 
 /**
- * Format the full error detail from a Jira API error response for display.
+ * Format the full error detail from a Jira API error response.
  */
 function formatApiError(err) {
   const data = err.response?.data;
@@ -229,13 +344,13 @@ function formatApiError(err) {
 
 /**
  * Post a new issue to Jira. If the API rejects with a Team-related error,
- * automatically inherit the team from the parent issue (if one is set) and retry.
+ * automatically inherit the team from the parent issue and retry once.
  */
-async function createIssue(payload) {
-  const url = `${JIRA_BASE_URL}/rest/api/3/issue`;
+async function createIssue(site, payload) {
+  const url = `${site.url}/rest/api/3/issue`;
 
   try {
-    const response = await axios.post(url, payload, { headers: authHeaders() });
+    const response = await axios.post(url, payload, { headers: authHeaders(site) });
     return response.data; // { id, key, self }
   } catch (err) {
     const data = err.response?.data;
@@ -243,21 +358,22 @@ async function createIssue(payload) {
       data?.errorMessages?.some((m) => /team/i.test(m)) ||
       (data?.errors && Object.keys(data.errors).some((k) => /team/i.test(k)));
 
-    // If it's a Team field error and we have a parent, auto-inherit the team and retry once.
+    // If it's a Team field error and we have a parent, auto-inherit and retry once.
     const parentKey = payload.fields?.parent?.key;
     if (isTeamError && parentKey) {
-      const teamId = await fetchTeamFromIssue(parentKey);
+      const teamId = await fetchTeamFromIssue(site, parentKey);
       if (teamId) {
         const retryPayload = {
           ...payload,
           fields: { ...payload.fields, customfield_10200: teamId },
         };
-        const retryResponse = await axios.post(url, retryPayload, { headers: authHeaders() });
+        const retryResponse = await axios.post(url, retryPayload, {
+          headers: authHeaders(site),
+        });
         return { ...retryResponse.data, _inheritedTeam: teamId };
       }
     }
 
-    // Re-throw with a readable message attached
     err._formattedDetail = formatApiError(err);
     throw err;
   }
@@ -270,8 +386,26 @@ async function createIssue(payload) {
 async function main() {
   const args = parseArgs(process.argv);
 
+  const sites = loadSites();
+
+  // --list-sites: print configured sites and exit
+  if (args.listSites) {
+    console.log("\nConfigured Jira sites:\n");
+    for (const [name, cfg] of Object.entries(sites)) {
+      const isDefault =
+        name === (process.env.JIRA_DEFAULT_SITE || Object.keys(sites)[0]);
+      console.log(
+        `  ${isDefault ? "*" : " "} ${name.padEnd(20)} ${cfg.url}${cfg.defaultProject ? `  (default project: ${cfg.defaultProject})` : ""}`
+      );
+    }
+    console.log('\n  * = default site (used when --site is not specified)\n');
+    process.exit(0);
+  }
+
   if (!args.file && !args.json) {
-    console.error("[ERROR] Either --file <path> or --json <string> is required.");
+    console.error(
+      "[ERROR] Either --file <path> or --json <string> is required."
+    );
     printHelp();
     process.exit(1);
   }
@@ -281,9 +415,10 @@ async function main() {
     process.exit(1);
   }
 
-  if (!args.dryRun) validateEnv();
+  const site = resolveSite(sites, args.site);
+  const defaultProject = args.project || site.defaultProject;
 
-  const defaultProject = args.project || JIRA_DEFAULT_PROJECT;
+  console.log(`\nTarget site: ${site.name} (${site.url})`);
 
   let records;
   if (args.json) {
@@ -299,7 +434,7 @@ async function main() {
   }
 
   const inputSource = args.json ? "--json input" : args.file;
-  console.log(`\nFound ${records.length} record(s) in ${inputSource}`);
+  console.log(`Found ${records.length} record(s) in ${inputSource}`);
   if (args.dryRun) console.log("[DRY RUN] No tickets will be created.\n");
 
   let created = 0;
@@ -319,18 +454,22 @@ async function main() {
     }
 
     if (args.dryRun) {
-      console.log(`[DRY RUN] Record ${index}: ${JSON.stringify(payload, null, 2)}`);
+      console.log(
+        `[DRY RUN] Record ${index}: ${JSON.stringify(payload, null, 2)}`
+      );
       continue;
     }
 
     try {
-      const result = await createIssue(payload);
+      const result = await createIssue(site, payload);
       console.log(
         `[OK]    Record ${index}: Created ${result.key} — ${record.summary}`
       );
-      console.log(`        URL: ${JIRA_BASE_URL}/browse/${result.key}`);
+      console.log(`        URL: ${site.url}/browse/${result.key}`);
       if (result._inheritedTeam) {
-        console.log(`        (Team auto-inherited from parent ${payload.fields.parent?.key})`);
+        console.log(
+          `        (Team auto-inherited from parent ${payload.fields.parent?.key})`
+        );
       }
       created++;
     } catch (err) {
