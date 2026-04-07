@@ -301,6 +301,8 @@ function buildIssuePayload(record, defaultProject) {
   if (record.assignee) fields.assignee = { accountId: record.assignee };
   if (labels && labels.length) fields.labels = labels;
   if (record.parent) fields.parent = { key: record.parent };
+  // Explicit team UUID: sets whichever field key is provided (or falls back to customfield_10200)
+  if (record.teamId) fields[record.teamField || "customfield_10200"] = record.teamId;
 
   return { fields };
 }
@@ -309,16 +311,25 @@ function buildIssuePayload(record, defaultProject) {
 // Jira API
 // ---------------------------------------------------------------------------
 
+// Known team custom field IDs across sites. The script tries all of them and
+// uses the first one that has a value set on the parent issue.
+const TEAM_CUSTOM_FIELDS = ["customfield_10200", "customfield_10001"];
+
 /**
- * Fetch the Team custom field value (customfield_10200) from a Jira issue.
- * Returns the raw string team ID, or null if not set.
+ * Fetch the Team custom field value from a Jira issue.
+ * Tries all known team field IDs and returns { fieldKey, teamId } for the
+ * first one that is populated, or null if none are set.
  */
 async function fetchTeamFromIssue(site, issueKey) {
   try {
-    const url = `${site.url}/rest/api/3/issue/${issueKey}?fields=customfield_10200`;
+    const fields = TEAM_CUSTOM_FIELDS.join(",");
+    const url = `${site.url}/rest/api/3/issue/${issueKey}?fields=${fields}`;
     const response = await axios.get(url, { headers: authHeaders(site) });
-    const team = response.data?.fields?.customfield_10200;
-    return team?.id ?? null;
+    for (const fieldKey of TEAM_CUSTOM_FIELDS) {
+      const team = response.data?.fields?.[fieldKey];
+      if (team?.id) return { fieldKey, teamId: team.id };
+    }
+    return null;
   } catch {
     return null;
   }
@@ -361,16 +372,16 @@ async function createIssue(site, payload) {
     // If it's a Team field error and we have a parent, auto-inherit and retry once.
     const parentKey = payload.fields?.parent?.key;
     if (isTeamError && parentKey) {
-      const teamId = await fetchTeamFromIssue(site, parentKey);
-      if (teamId) {
+      const found = await fetchTeamFromIssue(site, parentKey);
+      if (found) {
         const retryPayload = {
           ...payload,
-          fields: { ...payload.fields, customfield_10200: teamId },
+          fields: { ...payload.fields, [found.fieldKey]: found.teamId },
         };
         const retryResponse = await axios.post(url, retryPayload, {
           headers: authHeaders(site),
         });
-        return { ...retryResponse.data, _inheritedTeam: teamId };
+        return { ...retryResponse.data, _inheritedTeam: found.teamId, _inheritedField: found.fieldKey };
       }
     }
 
@@ -468,7 +479,7 @@ async function main() {
       console.log(`        URL: ${site.url}/browse/${result.key}`);
       if (result._inheritedTeam) {
         console.log(
-          `        (Team auto-inherited from parent ${payload.fields.parent?.key})`
+          `        (Team auto-inherited from parent ${payload.fields.parent?.key} via ${result._inheritedField})`
         );
       }
       created++;
