@@ -2,3 +2,6 @@
 node_modules/
 tmp/
 temp/
+
+epic-report/**.md
+epic-report/**.html
